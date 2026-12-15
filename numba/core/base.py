@@ -493,8 +493,8 @@ class BaseContext(object):
         If *align* is given, it is the guaranteed alignment for *ptr*
         (by default, the standard ABI alignment).
         """
-        dataval = self.data_model_manager[ty].as_data(builder, value)
-        builder.store(dataval, ptr, align=align)
+        dm = self.data_model_manager[ty]
+        dm.store_into_data_pointer(builder, value, ptr, align)
 
     def unpack_value(self, builder, ty, ptr, align=None):
         """

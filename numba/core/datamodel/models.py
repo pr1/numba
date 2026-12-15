@@ -85,6 +85,13 @@ class DataModel(object):
         """
         return self.from_data(builder, builder.load(ptr, align=align))
 
+    def store_into_data_pointer(self, builder, value, ptr, align=None):
+        """
+        Store value into a pointer to data.
+        This is the default implementation, sufficient for most purposes.
+        """
+        builder.store(self.as_data(builder, value), ptr, align=align)
+
     def traverse(self, builder):
         """
         Traverse contained members.
@@ -980,6 +987,10 @@ class RecordModel(CompositeModel):
 
     def load_from_data_pointer(self, builder, ptr, align=None):
         return builder.bitcast(ptr, self.get_value_type())
+
+    def store_into_data_pointer(self, builder, value, ptr, align=None):
+        one = ir.Constant(cgutils.intp_t, 1)
+        cgutils.raw_memmove(builder, ptr, value, one, self._fe_type.size)
 
 
 @register_default(types.UnicodeCharSeq)
