@@ -1542,6 +1542,10 @@ def copy_to_contiguous(context, builder, srcty, src, src_shapes, src_strides,
     allocsize = builder.mul(src.itemsize, src.nitems)
     data = builder.bitcast(context.nrt.allocate(builder, allocsize),
                            src_data.type)
+    if srcty.layout == 'C':
+        cgutils.raw_memcpy(builder, data, src_data, src.nitems, src.itemsize,
+                           align=1)
+        return data
     intp_t = context.get_value_type(types.intp)
     with cgutils.loop_nest(builder, src_shapes, intp_t) as indices:
         src_ptr = cgutils.get_item_pointer2(context, builder, src_data,
@@ -1549,7 +1553,8 @@ def copy_to_contiguous(context, builder, srcty, src, src_shapes, src_strides,
                                             srcty.layout, indices)
         dest_ptr = cgutils.get_item_pointer2(context, builder, data,
                                              src_shapes, None, 'C', indices)
-        builder.store(builder.load(src_ptr), dest_ptr)
+        val = load_item(context, builder, srcty, src_ptr)
+        context.pack_value(builder, srcty.dtype, val, dest_ptr)
     return data
 
 
@@ -5431,7 +5436,8 @@ def _array_copy(context, builder, sig, args):
             dest_ptr = cgutils.get_item_pointer2(context, builder, dest_data,
                                                  shapes, dest_strides,
                                                  rettype.layout, indices)
-            builder.store(builder.load(src_ptr), dest_ptr)
+            val = load_item(context, builder, arytype, src_ptr)
+            store_item(context, builder, rettype, val, dest_ptr)
 
     return impl_ret_new_ref(context, builder, sig.return_type, ret._getvalue())
 

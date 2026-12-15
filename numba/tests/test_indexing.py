@@ -1098,6 +1098,61 @@ class TestSetItem(MemoryLeakMixin, TestCase):
         expected[1:] = expected[:-1].copy()
         self.assertPreciseEqual(a, expected)
 
+    def test_setitem_large_record_memmove(self):
+        # Storing a record through pack_value (and copying in copy_to_contiguous
+        # / array.copy) emits llvm.memmove / llvm.memcpy instead of loading a
+        # whole [N x i8] SSA aggregate, avoiding LICM/SelectionDAG blowup on
+        # large structured rows.
+        dt = np.dtype([("ts", np.int64), ("v", np.complex64, (32, 32))],
+                      align=True)
+
+        @njit
+        def assign(dst, src):
+            dst[:] = src
+
+        @njit
+        def shift(a):
+            a[1:] = a[:-1]
+
+        @njit
+        def copy_strided(a):
+            return a.copy()
+
+        src = np.zeros(4, dtype=dt)
+        src["ts"] = np.arange(4)
+        src["v"] = np.arange(4, dtype=np.float32)[:, None, None] + 1j
+        dst = np.zeros(4, dtype=dt)
+        assign(dst, src)
+        self.assertPreciseEqual(dst, src)
+
+        # Broadcast a single record row across a slice.
+        dst_bc = np.zeros(4, dtype=dt)
+        assign(dst_bc, src[:1])
+        self.assertPreciseEqual(dst_bc, np.repeat(src[:1], 4))
+
+        # Overlapping slice assignment (both C-contiguous and strided).
+        a = src.copy()
+        shift(a)
+        expected = src.copy()
+        expected[1:] = expected[:-1].copy()
+        self.assertPreciseEqual(a, expected)
+
+        a_strided = np.zeros(8, dtype=dt)
+        a_strided[::2] = src
+        shift(a_strided[::2])
+        self.assertPreciseEqual(a_strided[::2].copy(), expected)
+
+        # Non-contiguous copy of a record array.
+        strided = copy_strided(src[::2])
+        self.assertPreciseEqual(strided, src[::2].copy())
+
+        for fn in (assign, shift, copy_strided):
+            for sig in fn.signatures:
+                llvm_ir = fn.inspect_llvm(sig)
+                self.assertIn("llvm.memmove", llvm_ir)
+                self.assertNotIn("load i8,", llvm_ir)
+                self.assertNotIn("store i8 ", llvm_ir)
+
     def test_setitem_readonly(self):
         arr = np.arange(5)
         arr.flags.writeable = False
