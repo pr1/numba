@@ -28,6 +28,7 @@ from numba.core.imputils import (lower_builtin, lower_getattr,
                                  impl_ret_new_ref, impl_ret_untracked,
                                  RefType)
 from numba.core.typing import signature
+from numba.core.typing.arraydecl import get_array_index_type
 from numba.core.types import StringLiteral
 from numba.core.extending import (register_jitable, overload, overload_method,
                                   intrinsic, overload_attribute)
@@ -604,15 +605,17 @@ def setitem_array(context, builder, sig, args):
             basic_indexing(context, builder, aryty, ary, index_types, indices,
                            boundscheck=context.enable_boundscheck)
     except NotImplementedError:
+        basic = None
         use_fancy_indexing = True
     else:
+        basic = (dataptr, shapes, strides)
         use_fancy_indexing = bool(shapes)
 
     if use_fancy_indexing:
         # Index describes a non-trivial view => use generic slice assignment
         # (NOTE: this also handles scalar broadcasting)
         return fancy_setslice(context, builder, sig, args,
-                              index_types, indices)
+                              index_types, indices, basic=basic)
 
     # Store source value the given location
     val = context.cast(builder, val, valty, aryty.dtype)
@@ -1926,7 +1929,21 @@ def ol_raise_with_shape_context_cpu(src_shapes, index_shape):
         return impl
 
 
-def fancy_setslice(context, builder, sig, args, index_types, indices):
+def _can_memmove_setslice(context, aryty, idxty, srcty, basic):
+    if basic is None or not isinstance(srcty, types.Buffer):
+        return False
+    if srcty.dtype != aryty.dtype or srcty.ndim != len(basic[1]):
+        return False
+    if context.data_model_manager[aryty.dtype].contains_nrt_meminfo():
+        return False
+    info = get_array_index_type(aryty, idxty)
+    if info is None or info.advanced or not isinstance(info.result, types.Buffer):
+        return False
+    dl, sl = info.result.layout, srcty.layout
+    return dl in ('C', 'F') and sl in ('C', 'F') and (dl == sl or srcty.ndim <= 1)
+
+
+def fancy_setslice(context, builder, sig, args, index_types, indices, basic=None):
     """
     Implement slice assignment for arrays.  This implementation works for
     basic as well as fancy indexing, since there's no functional difference
@@ -2014,65 +2031,82 @@ def fancy_setslice(context, builder, sig, args, index_types, indices):
                     context, builder, src_shapes, index_shape
                 )
 
-        # Check for array overlap
-        src_start, src_end = get_array_memory_extents(context, builder, srcty,
-                                                      src, src_shapes,
-                                                      src_strides, src_data)
-        dest_lower, dest_upper = indexer.get_offset_bounds(dest_strides,
-                                                           ary.itemsize)
-        dest_start, dest_end = compute_memory_extents(context, builder,
-                                                      dest_lower, dest_upper,
-                                                      dest_data)
-        use_copy = extents_may_overlap(context, builder, src_start, src_end,
-                                       dest_start, dest_end)
+        def emit_loop_assign():
+            # Check for array overlap
+            src_start, src_end = get_array_memory_extents(context, builder, srcty,
+                                                          src, src_shapes,
+                                                          src_strides, src_data)
+            dest_lower, dest_upper = indexer.get_offset_bounds(dest_strides,
+                                                               ary.itemsize)
+            dest_start, dest_end = compute_memory_extents(context, builder,
+                                                          dest_lower, dest_upper,
+                                                          dest_data)
+            use_copy = extents_may_overlap(context, builder, src_start, src_end,
+                                           dest_start, dest_end)
 
-        def assign_from(loop_indexer, data, layout, strides):
-            # One loop over the destination, reading the source broadcast
-            # onto it. A broadcast source extent is 1 or the destination's,
-            # and the index is below the destination's: the source index is
-            # `extent == 1 ? 0 : index`, a select LLVM hoists (it was a
-            # division, `index % extent`, per element and dimension).
-            dest_indices = loop_indexer.begin_loops()
-            # No need to check for wraparound, as the indexers all ensure
-            # a positive index is returned.
-            dest_ptr = cgutils.get_item_pointer2(
-                context, builder, dest_data, dest_shapes, dest_strides,
-                aryty.layout, dest_indices, wraparound=False,
-                boundscheck=context.enable_boundscheck)
-            src_indices = loop_indexer.get_src_indices()[-len(src_shapes):]
-            zero = context.get_constant(types.intp, 0)
-            src_indices = ([zero] * (len(src_shapes) - len(src_indices))
-                           + list(src_indices))
-            src_indices = [
-                builder.select(builder.icmp_unsigned('==', extent, one),
-                               zero, index)
-                for index, extent in zip(src_indices, src_shapes)
-            ]
-            src_ptr = cgutils.get_item_pointer2(
-                context, builder, data, src_shapes, strides, layout,
-                src_indices, wraparound=False)
-            val = load_item(context, builder, srcty, src_ptr)
-            val = context.cast(builder, val, src_dtype, aryty.dtype)
-            store_item(context, builder, aryty, val, dest_ptr)
-            loop_indexer.end_loops()
+            def assign_from(loop_indexer, data, layout, strides):
+                # One loop over the destination, reading the source broadcast
+                # onto it. A broadcast source extent is 1 or the destination's,
+                # and the index is below the destination's: the source index is
+                # `extent == 1 ? 0 : index`, a select LLVM hoists (it was a
+                # division, `index % extent`, per element and dimension).
+                dest_indices = loop_indexer.begin_loops()
+                # No need to check for wraparound, as the indexers all ensure
+                # a positive index is returned.
+                dest_ptr = cgutils.get_item_pointer2(
+                    context, builder, dest_data, dest_shapes, dest_strides,
+                    aryty.layout, dest_indices, wraparound=False,
+                    boundscheck=context.enable_boundscheck)
+                src_indices = loop_indexer.get_src_indices()[-len(src_shapes):]
+                zero = context.get_constant(types.intp, 0)
+                src_indices = ([zero] * (len(src_shapes) - len(src_indices))
+                               + list(src_indices))
+                src_indices = [
+                    builder.select(builder.icmp_unsigned('==', extent, one),
+                                   zero, index)
+                    for index, extent in zip(src_indices, src_shapes)
+                ]
+                src_ptr = cgutils.get_item_pointer2(
+                    context, builder, data, src_shapes, strides, layout,
+                    src_indices, wraparound=False)
+                val = load_item(context, builder, srcty, src_ptr)
+                val = context.cast(builder, val, src_dtype, aryty.dtype)
+                store_item(context, builder, aryty, val, dest_ptr)
+                loop_indexer.end_loops()
 
-        # Two loops rather than one reading through a pointer that is either
-        # the source or its copy: alias analysis sees the source itself in
-        # the common, disjoint case.
-        with builder.if_else(use_copy, likely=False) as (overlapping, disjoint):
-            with overlapping:
-                # Overlapping storage: copy the source first, as NumPy does.
-                copy = copy_to_contiguous(context, builder, srcty, src,
-                                          src_shapes, src_strides, src_data)
-                copy_indexer = FancyIndexer(context, builder, aryty, ary,
-                                            index_types, indices,
-                                            subspace_shape_tuple)
-                copy_indexer.prepare()
-                assign_from(copy_indexer, copy, 'C', None)
-                context.nrt.free(builder, builder.bitcast(
-                    copy, cgutils.voidptr_t))
-            with disjoint:
-                assign_from(indexer, src_data, srcty.layout, src_strides)
+            # Two loops rather than one reading through a pointer that is either
+            # the source or its copy: alias analysis sees the source itself in
+            # the common, disjoint case.
+            with builder.if_else(use_copy, likely=False) as (overlapping, disjoint):
+                with overlapping:
+                    # Overlapping storage: copy the source first, as NumPy does.
+                    copy = copy_to_contiguous(context, builder, srcty, src,
+                                              src_shapes, src_strides, src_data)
+                    copy_indexer = FancyIndexer(context, builder, aryty, ary,
+                                                index_types, indices,
+                                                subspace_shape_tuple)
+                    copy_indexer.prepare()
+                    assign_from(copy_indexer, copy, 'C', None)
+                    context.nrt.free(builder, builder.bitcast(
+                        copy, cgutils.voidptr_t))
+                with disjoint:
+                    assign_from(indexer, src_data, srcty.layout, src_strides)
+
+        if _can_memmove_setslice(context, aryty, sig.args[1], srcty, basic):
+            dataptr, shapes, _ = basic
+            same_shape = cgutils.true_bit
+            for s, d in zip(src_shapes, shapes):
+                same_shape = builder.and_(same_shape, builder.icmp_signed('==', s, d))
+            with builder.if_else(same_shape, likely=True) as (exact, broadcast):
+                with exact:
+                    nitems = context.get_constant(types.intp, 1)
+                    for d in shapes:
+                        nitems = builder.mul(nitems, d)
+                    cgutils.raw_memmove(builder, dataptr, src_data, nitems, ary.itemsize)
+                with broadcast:
+                    emit_loop_assign()
+        else:
+            emit_loop_assign()
 
     elif isinstance(srcty, types.Sequence):
         src_dtype = srcty.dtype

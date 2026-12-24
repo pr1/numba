@@ -1153,6 +1153,108 @@ class TestSetItem(MemoryLeakMixin, TestCase):
                 self.assertNotIn("load i8,", llvm_ir)
                 self.assertNotIn("store i8 ", llvm_ir)
 
+    def test_setitem_contiguous_memmove(self):
+        # Contiguous same-layout, same-dtype slice assignment lowers to a
+        # single llvm.memmove without overlap-copy NRT allocation when shapes
+        # match, while preserving broadcasting, layout conversion, and errors.
+        @njit
+        def assign_all(dst, src):
+            dst[:] = src
+
+        @njit
+        def assign_row(dst, i, src):
+            dst[i] = src
+
+        @njit
+        def shift_right(a):
+            a[1:] = a[:-1]
+
+        @njit
+        def shift_left(a):
+            a[:-1] = a[1:]
+
+        @njit
+        def shift_checked(a):
+            if a.shape[0] >= 2:
+                a[1:] = a[:-1]
+
+        @njit
+        def assign_rev(dst, src):
+            dst[::-1] = src
+
+        @njit
+        def assign_empty(dst, src):
+            dst[3:1] = src
+
+        # Contiguous C 2D + row assignment + overlap in both directions.
+        src = (np.arange(24, dtype=np.float32).reshape(4, 6) + 1j).astype(np.complex64)
+        dst = np.zeros_like(src)
+        assign_all(dst, src)
+        self.assertPreciseEqual(dst, src)
+
+        dst2 = np.zeros_like(src)
+        assign_row(dst2, 2, src[1])
+        self.assertPreciseEqual(dst2[2], src[1])
+
+        a = src.copy()
+        shift_right(a)
+        expected = src.copy()
+        expected[1:] = expected[:-1].copy()
+        self.assertPreciseEqual(a, expected)
+
+        b = src.copy()
+        shift_left(b)
+        expected_l = src.copy()
+        expected_l[:-1] = expected_l[1:].copy()
+        self.assertPreciseEqual(b, expected_l)
+
+        # Overlapping shifts emit llvm.memmove; when shapes are provably equal,
+        # LLVM folds same_shape to true and drops the overlap-alloc fallback.
+        for fn in (shift_right, shift_left):
+            llvm_ir = fn.inspect_llvm(fn.signatures[0])
+            self.assertIn("llvm.memmove", llvm_ir)
+
+        c = src.copy()
+        shift_checked(c)
+        self.assertPreciseEqual(c, expected)
+        checked_ir = shift_checked.inspect_llvm(shift_checked.signatures[0])
+        self.assertIn("llvm.memmove", checked_ir)
+        self.assertNotIn("NRT_Allocate", checked_ir)
+
+        # Runtime broadcast (1, 6) -> (4, 6) still falls through to loop.
+        dst_bc = np.zeros_like(src)
+        assign_all(dst_bc, src[:1])
+        self.assertPreciseEqual(dst_bc, np.repeat(src[:1], 4, axis=0))
+
+        # Contiguous F-to-F works via memmove; F-to-C 2D must not memmove.
+        src_f = np.asfortranarray(src)
+        dst_f = np.zeros_like(src_f)
+        assign_all(dst_f, src_f)
+        self.assertPreciseEqual(dst_f, src_f)
+
+        dst_fc = np.zeros_like(src_f)
+        assign_all(dst_fc, src)
+        self.assertPreciseEqual(dst_fc, src_f)
+
+        # Negative step and empty slice.
+        dst_rev = np.zeros_like(src)
+        assign_rev(dst_rev, src)
+        self.assertPreciseEqual(dst_rev, src[::-1].copy())
+
+        dst_emp = src.copy()
+        assign_empty(dst_emp, np.empty((0, 6), dtype=np.complex64))
+        self.assertPreciseEqual(dst_emp, src)
+
+    def test_setitem_contiguous_memmove_error(self):
+        @njit
+        def assign_all(dst, src):
+            dst[:] = src
+
+        with self.assertRaises(ValueError):
+            assign_all(np.zeros((4, 6), dtype=np.complex64),
+                       np.zeros((3, 6), dtype=np.complex64))
+        self.disable_leak_check()
+
     def test_setitem_readonly(self):
         arr = np.arange(5)
         arr.flags.writeable = False
