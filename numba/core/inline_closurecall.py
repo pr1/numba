@@ -507,7 +507,7 @@ class InlineWorker(object):
         return self.inline_ir(caller_ir, block, i, callee_ir, freevars,
                               arg_typs=arg_typs)
 
-    def run_untyped_passes(self, func, enable_ssa=False):
+    def run_untyped_passes(self, func, enable_ssa=False, args=None):
         """
         Run the compiler frontend's untyped passes over the given Python
         function, and return the function's canonical Numba IR.
@@ -539,9 +539,12 @@ class InlineWorker(object):
         state.metadata = {}
 
         ExtractByteCode().run_pass(state)
-        # This is a lie, just need *some* args for the case where an obj mode
-        # with lift is needed
-        state.args = len(state.bc.func_id.pysig.parameters) * (types.pyobject,)
+        if args is None:
+            # This is a lie, just need *some* args for the case where an obj mode
+            # with lift is needed
+            state.args = len(state.bc.func_id.pysig.parameters) * (types.pyobject,)
+        else:
+            state.args = args
 
         pm = self._compiler_pipeline(state)
 

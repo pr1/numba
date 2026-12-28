@@ -1191,6 +1191,29 @@ class TestOverloadInlining(MemoryLeakMixin, InliningBase):
         self.assertEqual(bar(1), 2)
         self.assertEqual(baz(1), 1.5)
 
+    def test_inline_always_literal_unroll(self):
+        # run_untyped_passes receives folded_args so LiteralUnroll inside an
+        # always-inlined overload can inspect heterogeneous tuple arguments.
+        from numba import literal_unroll
+
+        def sum_mixed(tup):
+            pass
+
+        @overload(sum_mixed, inline='always')
+        def sum_mixed_overload(tup):
+            def impl(tup):
+                acc = 0.0
+                for x in literal_unroll(tup):
+                    acc += x
+                return acc
+            return impl
+
+        @njit
+        def caller(a, b):
+            return sum_mixed((a, b))
+
+        self.assertEqual(caller(np.int64(2), np.float64(3.5)), 5.5)
+
 
 class TestOverloadMethsAttrsInlining(InliningBase):
     def setUp(self):

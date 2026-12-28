@@ -663,7 +663,8 @@ class _OverloadFunctionTemplate(AbstractTemplate):
             # context see #5887.
             try:
                 ir = inline_worker.run_untyped_passes(
-                    disp_type.dispatcher.py_func, enable_ssa=True
+                    disp_type.dispatcher.py_func, enable_ssa=True,
+                    args=folded_args,
                 )
 
                 (
