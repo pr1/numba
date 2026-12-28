@@ -351,6 +351,9 @@ class BoundFunction(Callable, Opaque):
     """
     A function with an implicit first argument (denoted as *this* below).
     """
+    # False: created by getattr(receiver, name) where receiver is self.
+    # True: first-class bound method value carrying self in its own storage.
+    self_from_value = False
 
     def __init__(self, template, this):
         # Create a derived template with an attribute *this*

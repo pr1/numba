@@ -717,7 +717,11 @@ class InlineOverloads(FunctionPass):
                     # so KeyError
                     return None
                 if not hasattr(func_ty, 'get_call_type'):
-                    return None
+                    func_ty = state.typingctx.resolve_getattr(
+                        func_ty, '__call__'
+                    )
+                    if func_ty is None or not hasattr(func_ty, 'get_call_type'):
+                        return None
 
             elif is_operator_or_getitem(expr):
                 func_ty = state.typingctx.resolve_value_type(expr.fn)
@@ -725,6 +729,10 @@ class InlineOverloads(FunctionPass):
                 return None
 
             return func_ty
+
+        func_ty = get_func_type(state, expr)
+        if func_ty is None:
+            return None
 
         if expr.op == 'call':
             # try and get a definition for the call, this isn't always
@@ -734,15 +742,14 @@ class InlineOverloads(FunctionPass):
             try:
                 to_inline = state.func_ir.get_definition(expr.func)
             except Exception:
-                return None
+                raw_ty = state.typemap[expr.func.name]
+                if not (getattr(raw_ty, 'self_from_value', False)
+                        or not hasattr(raw_ty, 'get_call_type')):
+                    return None
 
             # do not handle closure inlining here, another pass deals with that
             if getattr(to_inline, 'op', False) == 'make_function':
                 return None
-
-        func_ty = get_func_type(state, expr)
-        if func_ty is None:
-            return None
 
         sig = state.calltypes[expr]
         if not sig:
@@ -831,7 +838,8 @@ class InlineOverloads(FunctionPass):
 
         if do_inline:
             if is_method:
-                if not self._add_method_self_arg(state, expr):
+                i = self._add_method_self_arg(state, block, i, expr)
+                if i is None:
                     return False
             arg_typs = template._inline_overloads[arg_typs]['folded_args']
             iinfo = template._inline_overloads[arg_typs]['iinfo']
@@ -849,12 +857,24 @@ class InlineOverloads(FunctionPass):
         else:
             return False
 
-    def _add_method_self_arg(self, state, expr):
+    def _add_method_self_arg(self, state, block, i, expr):
+        raw_ty = state.typemap[expr.func.name]
+        if not hasattr(raw_ty, 'get_call_type'):
+            expr.args.insert(0, expr.func)
+            return i
+        if getattr(raw_ty, 'self_from_value', False):
+            self_var = block.scope.redefine("$method_self", loc=expr.loc)
+            cast_expr = ir.Expr.cast(value=expr.func, loc=expr.loc)
+            block.body.insert(i, ir.Assign(cast_expr, self_var, expr.loc))
+            state.typemap[self_var.name] = raw_ty.this
+            state.func_ir._definitions[self_var.name].append(cast_expr)
+            expr.args.insert(0, self_var)
+            return i + 1
         func_def = guard(get_definition, state.func_ir, expr.func)
         if func_def is None:
-            return False
+            return None
         expr.args.insert(0, func_def.value)
-        return True
+        return i
 
 
 @register_pass(mutates_CFG=False, analysis_only=False)

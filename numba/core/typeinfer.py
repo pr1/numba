@@ -723,7 +723,8 @@ class GetAttrConstraint(object):
             typeinfer.refine_map[self.target] = self
 
     def refine(self, typeinfer, target_type):
-        if isinstance(target_type, types.BoundFunction):
+        if (isinstance(target_type, types.BoundFunction)
+                and not target_type.self_from_value):
             recvr = target_type.this
             assert recvr.is_precise()
             typeinfer.add_type(self.value.name, recvr, loc=self.loc)
