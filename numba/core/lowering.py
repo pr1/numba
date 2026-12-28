@@ -1349,7 +1349,8 @@ class Lower(BaseLower):
             val = self.loadvar(expr.value.name)
             ty = self.typeof(expr.value.name)
 
-            if isinstance(resty, types.BoundFunction):
+            if (isinstance(resty, types.BoundFunction)
+                    and not resty.self_from_value):
                 # if we are getting out a method, assume we have typed this
                 # properly and just build a bound function object
                 casted = self.context.cast(self.builder, val, ty, resty.this)
