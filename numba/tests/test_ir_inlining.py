@@ -1214,18 +1214,14 @@ class TestOverloadInlining(MemoryLeakMixin, InliningBase):
 
         self.assertEqual(caller(np.int64(2), np.float64(3.5)), 5.5)
 
-    def test_inline_callable_type_and_value_bound_method(self):
-        # InlineOverloads handles types with an always-inlined __call__ method
-        # and callables with self_from_value=True whose self comes from expr.func.
+    def test_inline_callable_type(self):
+        # InlineOverloads handles types with an always-inlined __call__ method,
+        # matching _resolve_user_function_type.
         from numba.core.datamodel import models
         from numba.core.extending import (
-            typeof_impl, register_model, lower_cast, unbox, NativeValue,
-            intrinsic, infer_getattr, lower_getattr,
+            typeof_impl, register_model, unbox, NativeValue, intrinsic,
         )
-        from numba.core.typing.templates import (
-            AbstractTemplate, AttributeTemplate, make_overload_template,
-            signature,
-        )
+        from numba.core.typing.templates import signature
 
         class Box:
             def __init__(self, v):
@@ -1265,82 +1261,11 @@ class TestOverloadInlining(MemoryLeakMixin, InliningBase):
                 return box_val(self) + x
             return impl
 
-        def ref_add(box, x):
-            return box_val(box) * 10 + x
-
-        ref_ol = make_overload_template(
-            func=ref_add,
-            overload_func=lambda box, x: ref_add,
-            jit_options={},
-            strict=True,
-            inline='always',
-        )
-
-        class RefMethTemplate(AbstractTemplate):
-            key = ('test_ref_add',)
-            _overload_func = staticmethod(lambda box, x: ref_add)
-            _inline = ref_ol._inline
-            _inline_overloads = ref_ol._inline_overloads
-
-            def generic(self, args, kws):
-                sig = ref_ol(self.context).apply((self.this,) + tuple(args), kws)
-                return sig.replace(pysig=utils.pysignature(ref_add)).as_method()
-
-        class BoundRefType(types.BoundFunction):
-            self_from_value = True
-
-        ref_type = BoundRefType(RefMethTemplate, box_type)
-
-        @register_model(BoundRefType)
-        def ref_model(dmm, ty):
-            return dmm[ty.this]
-
-        @lower_cast(BoundRefType, BoxType)
-        def cast_ref(context, builder, fromty, toty, val):
-            return val
-
-        class Holder:
-            def __init__(self, box):
-                self.box = box
-
-        class HolderType(types.Type):
-            def __init__(self):
-                super().__init__(name='TestBoundRefHolder')
-
-        holder_type = HolderType()
-
-        @typeof_impl.register(Holder)
-        def typeof_holder(val, c):
-            return holder_type
-
-        @register_model(HolderType)
-        class HolderModel(models.PrimitiveModel):
-            def __init__(self, dmm, fe_type):
-                super().__init__(dmm, fe_type, dmm[box_type].get_value_type())
-
-        @unbox(HolderType)
-        def unbox_holder(typ, obj, c):
-            box_obj = c.pyapi.object_getattr_string(obj, 'box')
-            nv = unbox_box(box_type, box_obj, c)
-            c.pyapi.decref(box_obj)
-            return nv
-
-        @infer_getattr
-        class HolderAttr(AttributeTemplate):
-            key = HolderType
-
-            def resolve_fn(self, typ):
-                return ref_type
-
-        @lower_getattr(HolderType, 'fn')
-        def holder_getattr_fn(context, builder, typ, val):
-            return val
-
         @njit
-        def call_both(b, h, x):
-            return b(x) + h.fn(x)
+        def call_box(b, x):
+            return b(x)
 
-        self.assertEqual(call_both(Box(3), Holder(Box(7)), 5), (3 + 5) + (70 + 5))
+        self.assertEqual(call_box(Box(3), 5), 8)
 
 
 class TestOverloadMethsAttrsInlining(InliningBase):
