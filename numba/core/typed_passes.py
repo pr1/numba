@@ -743,8 +743,7 @@ class InlineOverloads(FunctionPass):
                 to_inline = state.func_ir.get_definition(expr.func)
             except Exception:
                 raw_ty = state.typemap[expr.func.name]
-                if not (getattr(raw_ty, 'self_from_value', False)
-                        or not hasattr(raw_ty, 'get_call_type')):
+                if hasattr(raw_ty, 'get_call_type'):
                     return None
 
             # do not handle closure inlining here, another pass deals with that
@@ -838,8 +837,7 @@ class InlineOverloads(FunctionPass):
 
         if do_inline:
             if is_method:
-                i = self._add_method_self_arg(state, block, i, expr)
-                if i is None:
+                if not self._add_method_self_arg(state, expr):
                     return False
             arg_typs = template._inline_overloads[arg_typs]['folded_args']
             iinfo = template._inline_overloads[arg_typs]['iinfo']
@@ -857,24 +855,16 @@ class InlineOverloads(FunctionPass):
         else:
             return False
 
-    def _add_method_self_arg(self, state, block, i, expr):
+    def _add_method_self_arg(self, state, expr):
         raw_ty = state.typemap[expr.func.name]
         if not hasattr(raw_ty, 'get_call_type'):
             expr.args.insert(0, expr.func)
-            return i
-        if getattr(raw_ty, 'self_from_value', False):
-            self_var = block.scope.redefine("$method_self", loc=expr.loc)
-            cast_expr = ir.Expr.cast(value=expr.func, loc=expr.loc)
-            block.body.insert(i, ir.Assign(cast_expr, self_var, expr.loc))
-            state.typemap[self_var.name] = raw_ty.this
-            state.func_ir._definitions[self_var.name].append(cast_expr)
-            expr.args.insert(0, self_var)
-            return i + 1
+            return True
         func_def = guard(get_definition, state.func_ir, expr.func)
         if func_def is None:
-            return None
+            return False
         expr.args.insert(0, func_def.value)
-        return i
+        return True
 
 
 @register_pass(mutates_CFG=False, analysis_only=False)
