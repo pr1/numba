@@ -1259,6 +1259,18 @@ class MixedContainerUnroller(FunctionPass):
 
         # 2. get switch data
         switch_data = self.analyse_tuple(target_ty)
+        if not switch_data:
+            # Empty container: loop executes zero times; jump straight to the
+            # exit and prune the now-unreachable loop body (including any
+            # early-return/raise/break blocks dominated by it).
+            blks = state.func_ir.blocks
+            header = blks[loop_info.loop.header]
+            branch = header.body[-1]
+            header.body[-1] = ir.Jump(branch.falsebr, branch.loc)
+            cfg = compute_cfg_from_blocks(blks)
+            for dead in cfg.dead_nodes():
+                blks.pop(dead)
+            return
 
         # 3. generate switch IR
         index = func_ir._definitions[tuple_getitem[0].value.index.name][0]
@@ -1402,7 +1414,7 @@ class IterLoopCanonicalization(FunctionPass):
 
                     # now check the type is supported
                     ty = partial_typemap.get(call.args[0].name, None)
-                    if ty and isinstance(ty, self._accepted_types):
+                    if ty is not None and isinstance(ty, self._accepted_types):
                         return len(loop.entries) == 1
                 else:
                     return len(loop.entries) == 1

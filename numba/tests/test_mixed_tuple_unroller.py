@@ -2060,6 +2060,51 @@ class TestLiteralUnrollPassTriggering(TestCase):
         cres = foo.overloads[foo.signatures[0]]
         self.assertTrue(cres.metadata['mutation_results'][LiteralUnroll])
 
+    def test_empty_container_unroll(self):
+        @njit
+        def empty_arg(tup):
+            acc = 7
+            for x in literal_unroll(tup):
+                acc += x.nonexistent_attr
+            return acc
+
+        @njit
+        def empty_literal_and_early_return(tup):
+            for x in literal_unroll(tup):
+                if x.flag:
+                    return False
+            for x in literal_unroll(()):
+                if x.flag:
+                    return False
+            for x in literal_unroll([]):
+                if x.flag:
+                    return False
+            return True
+
+        @njit
+        def empty_for_else(tup):
+            out = 0
+            for x in literal_unroll(tup):
+                out += x.nonexistent_attr
+                if out > 10:
+                    break
+            else:
+                out = 42
+            return out
+
+        @njit
+        def empty_nested_loop(tup):
+            acc = 1
+            for x in literal_unroll(tup):
+                for j in range(4):
+                    acc += x.step(j)
+            return acc
+
+        self.assertEqual(empty_arg(()), 7)
+        self.assertTrue(empty_literal_and_early_return(()))
+        self.assertEqual(empty_for_else(()), 42)
+        self.assertEqual(empty_nested_loop(()), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
